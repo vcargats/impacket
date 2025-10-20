@@ -2358,6 +2358,9 @@ class SAMRTests(DCERPCTests):
         resp = dce.request(request)
         resp.dump()
 
+    def test_hSamrUnicodeChangePasswordUser4(self):
+        pass
+
 
 @pytest.mark.remote
 class SAMRTestsSMBTransport(SAMRTests, unittest.TestCase):

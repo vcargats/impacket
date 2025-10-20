@@ -30,7 +30,7 @@ from binascii import unhexlify
 from impacket.dcerpc.v5.ndr import NDRCALL, NDR, NDRSTRUCT, NDRUNION, NDRPOINTER, NDRUniConformantArray, \
     NDRUniConformantVaryingArray, NDRENUM
 from impacket.dcerpc.v5.dtypes import NULL, RPC_UNICODE_STRING, ULONG, USHORT, UCHAR, LARGE_INTEGER, RPC_SID, LONG, STR, \
-    LPBYTE, SECURITY_INFORMATION, PRPC_SID, PRPC_UNICODE_STRING, LPWSTR
+    LPBYTE, SECURITY_INFORMATION, PRPC_SID, PRPC_UNICODE_STRING, LPWSTR, ULONGLONG
 from impacket.dcerpc.v5.rpcrt import DCERPCException
 from impacket import nt_errors, LOG
 from impacket.uuid import uuidtup_to_bin
@@ -1030,6 +1030,33 @@ class SAMPR_ENCRYPTED_USER_PASSWORD_NEW(NDRSTRUCT):
     )
     def getAlignment(self):
         return 1
+
+# 2.2.7.22.1 SAMPR_ENCRYPTED_PASSWORD_AES
+# Helper classes for variable-size Cipher array
+class CIPHER_ARRAY(NDRUniConformantArray):
+    item = 'c'
+
+class PCIPHER_ARRAY(NDRPOINTER):
+    referent = (
+        ('Data', CIPHER_ARRAY),
+    )
+
+class SAMPR_ENCRYPTED_PASSWORD_AES(NDRSTRUCT):
+    structure = (
+        ('AuthData', '64s=b""'),
+        ('Salt', '16s=b""'),
+        ('cbCipher', ULONG),
+        ('Cipher', PCIPHER_ARRAY),
+        ('PBKDF2Iterations', ULONGLONG),
+    )
+    def getAlignment(self):
+        return 1
+
+
+class PSAMPR_ENCRYPTED_PASSWORD_AES(NDRPOINTER):
+    referent = (
+        ('Data', SAMPR_ENCRYPTED_PASSWORD_AES),
+    )
 
 # 2.2.7.23 SAMPR_USER_INTERNAL1_INFORMATION
 class SAMPR_USER_INTERNAL1_INFORMATION(NDRSTRUCT):
@@ -2313,6 +2340,19 @@ class SamrConnect4Response(NDRCALL):
        ('ErrorCode',ULONG),
     )
 
+class SamrUnicodeChangePasswordUser4(NDRCALL):
+    opnum = 73
+    structure = (
+       ('ServerName', PRPC_UNICODE_STRING),
+       ('UserName', RPC_UNICODE_STRING),
+       ('EncryptedPassword', SAMPR_ENCRYPTED_PASSWORD_AES),
+    )
+
+class SamrUnicodeChangePasswordUser4Response(NDRCALL):
+    structure = (
+       ('ErrorCode',ULONG),
+    )
+
 class SamrConnect5(NDRCALL):
     opnum = 64
     structure = (
@@ -2434,6 +2474,7 @@ OPNUMS = {
 65 : (SamrRidToSid, SamrRidToSidResponse),
 66 : (SamrSetDSRMPassword, SamrSetDSRMPasswordResponse),
 67 : (SamrValidatePassword, SamrValidatePasswordResponse),
+73 : (SamrUnicodeChangePasswordUser4, SamrUnicodeChangePasswordUser4Response),
 }
 
 ################################################################################
@@ -2852,6 +2893,96 @@ def hSamrUnicodeChangePasswordUser2(dce, serverName='\x00', userName='', oldPass
     request['LmPresent'] = 0
     request['NewPasswordEncryptedWithOldLm'] = NULL
     request['OldLmOwfPasswordEncryptedWithNewNt'] = NULL
+
+    return dce.request(request)
+
+def hSamrUnicodeChangePasswordUser4(dce, serverName='\x00', userName='', oldPassword='', newPassword='', oldPwdHashNT=''):
+    request = SamrUnicodeChangePasswordUser4()
+    request['ServerName'] = serverName
+    request['UserName'] = userName
+
+    try:
+        from Cryptodome.Cipher import AES
+        from Cryptodome.Protocol.KDF import PBKDF2
+        from Cryptodome.Hash import HMAC, SHA512
+        from Cryptodome.Util.Padding import pad
+    except Exception:
+        LOG.critical("Warning: You don't have any crypto installed. You need pycryptodomex")
+        LOG.critical("See https://pypi.org/project/pycryptodomex/")
+    import random
+    from impacket import ntlm
+
+    if oldPwdHashNT == '':
+        oldPwdHashNT = ntlm.NTOWFv1(oldPassword)
+    else:
+        # Let's convert the hash to binary form, if not yet
+        try:
+            oldPwdHashNT = unhexlify(oldPwdHashNT)
+        except:
+            pass
+
+    # Encode the new password as UTF-16LE
+    try:
+        encoded_password = newPassword.encode('utf-16le')
+    except UnicodeDecodeError:
+        import sys
+        encoded_password = newPassword.decode(sys.getfilesystemencoding()).encode('utf-16le')
+
+    # 2.2.6.32 SAMPR_ENCRYPTED_PASSWORD_AES - Based on Samba's encode_pwd_buffer514_from_str
+    # Format: length (2 bytes USHORT) + password_UTF16LE + random_padding
+    # Total size: 514 bytes (2 bytes length + 512 bytes password buffer)
+    password_len = len(encoded_password)
+    if password_len > 512:
+        raise ValueError("Password is too long")
+    
+    # Create plaintext buffer (514 bytes total):
+    # - 2 bytes: password length as USHORT
+    # - password data at the beginning of the 512-byte buffer
+    # - random padding fills the rest
+    password_buffer = encoded_password + os.urandom(512 - password_len)
+    plaintext = struct.pack('<H', password_len) + password_buffer
+    
+    # Apply PKCS#7 padding manually
+    # 514 bytes needs padding to reach next multiple of 16 (528 bytes)
+    plaintext = pad(plaintext, AES.block_size)
+
+    # Generate random salt/IV (16 bytes) and iteration count
+    salt = os.urandom(16)
+    iteration_count = random.randint(5000, 1000000)  # A reasonable default value
+
+    # Section 3.2.2.5: Generate CEK (Content Encryption Key) using PBKDF2 with HMAC-SHA-512
+    # For SamrUnicodeChangePasswordUser4, CEK is derived from the old password NT hash
+    CEK = PBKDF2(oldPwdHashNT, salt, dkLen=16, count=iteration_count, hmac_hash_module=SHA512)
+
+    # 2.2.1.18 AEAD-AES-256-CBC-HMAC-SHA512 Constants
+    SAM_AES256_ENC_KEY_STRING = b"Microsoft SAM encryption key AEAD-AES-256-CBC-HMAC-SHA512 16\x00"
+    SAM_AES256_MAC_KEY_STRING = b"Microsoft SAM MAC key AEAD-AES-256-CBC-HMAC-SHA512 16\x00"
+
+    # Note: enc_key is truncated to 32 bytes for AES-256
+    enc_key = HMAC.new(CEK, SAM_AES256_ENC_KEY_STRING, SHA512).digest()[:32]
+
+    # Note: the entire 64-byte mac_key is used
+    mac_key = HMAC.new(CEK, SAM_AES256_MAC_KEY_STRING, SHA512).digest()
+    
+    cipher = AES.new(enc_key, AES.MODE_CBC, salt)
+    Cipher = cipher.encrypt(plaintext) # AES-256-CBC
+
+    # 2.2.1.18 AEAD-AES-256-CBC-HMAC-SHA512 Constants
+    version_byte = b'\x01'  # SAMR_AES_VERSION_BYTE
+    version_byte_len = b'\x01'  # SAMR_AES_VERSION_BYTE_LEN (single byte, not struct packed)
+    AuthData = HMAC.new(mac_key, version_byte + salt + Cipher + version_byte_len, SHA512).digest()
+    
+    print(f"AuthData: {AuthData.hex()}")
+    print(f"Salt: {salt.hex()}")
+    print(f"Cipher length: {len(Cipher)}")
+    print(f"Cipher: {Cipher.hex()}")
+    print(f"Iteration count: {iteration_count}")
+
+    request['EncryptedPassword']['AuthData'] = AuthData
+    request['EncryptedPassword']['Salt'] = salt
+    request['EncryptedPassword']['cbCipher'] = len(Cipher)
+    request['EncryptedPassword']['Cipher'] = Cipher
+    request['EncryptedPassword']['PBKDF2Iterations'] = iteration_count
 
     return dce.request(request)
 
